@@ -719,6 +719,18 @@ async function authCall(grant, body) {
   sess = { access_token:j.access_token, refresh_token:j.refresh_token, expires_at:j.expires_at || Math.floor(Date.now() / 1000) + (j.expires_in || 3600), email:(j.user && j.user.email) || (sess && sess.email) || '' };
   saveSess();
 }
+/* Storage: renova a sessão antes de enviar e tenta de novo uma vez se o token tiver vencido
+   (o Storage responde 400 com "exp" em vez de 401). Sem isso, a central aberta por mais de 1 hora não subia arquivos. */
+async function sbStor(url, opt = {}) {
+  const auth = () => { opt.headers = { ...(opt.headers || {}), Authorization:'Bearer ' + sess.access_token }; };
+  if (sess && sess.expires_at - 60 < Date.now() / 1000) await authCall('refresh_token', { refresh_token:sess.refresh_token });
+  auth(); let r = await fetch(url, opt);
+  if (r.status === 400 || r.status === 401 || r.status === 403) {
+    const t = await r.clone().text();
+    if (/exp|jwt|token|unauthor/i.test(t)) { await authCall('refresh_token', { refresh_token:sess.refresh_token }); auth(); r = await fetch(url, opt); }
+  }
+  return r;
+}
 async function db(path, method = 'GET', body) {
   if (!sess) throw new AuthError('sem sessão');
   if (sess.expires_at - 60 < Date.now() / 1000) await authCall('refresh_token', { refresh_token:sess.refresh_token });
@@ -774,7 +786,7 @@ async function limpaEntregas() {
   const venc = (S.ent || []).filter(e => e.expira_em < hoje()); if (!venc.length) return;
   try {
     const paths = S.pec.filter(x => venc.some(e => e.id === x.entrega_id)).map(x => x.path);
-    if (paths.length) await fetch(`${SB}/storage/v1/object/central-entregas`, { method:'DELETE', headers:{ apikey:KEY, Authorization:'Bearer ' + sess.access_token, 'Content-Type':'application/json' }, body:JSON.stringify({ prefixes:paths }) });
+    if (paths.length) await sbStor(`${SB}/storage/v1/object/central-entregas`, { method:'DELETE', headers:{ apikey:KEY, Authorization:'Bearer ' + sess.access_token, 'Content-Type':'application/json' }, body:JSON.stringify({ prefixes:paths }) });
     await db(`central_entregas?id=in.(${venc.map(e => e.id).join(',')})`, 'DELETE');
     S.ent = S.ent.filter(e => !venc.includes(e)); S.pec = S.pec.filter(x => !venc.some(e => e.id === x.entrega_id));
   } catch (e) { console.error(e); }
@@ -1485,13 +1497,13 @@ async function subirEntrega(e, files, ordem0 = 0) {
   const out = [];
   for (const [i, f] of [...files].entries()) {
     const path = `${e.cliente_id}/${e.id}/${Math.random().toString(36).slice(2, 8)}-${nomeSeguro(f.name)}`;
-    const r = await fetch(`${SB}/storage/v1/object/central-entregas/${path.split('/').map(encodeURIComponent).join('/')}`, { method:'POST', headers:{ apikey:KEY, Authorization:'Bearer ' + sess.access_token, 'Content-Type':f.type || 'application/octet-stream', 'x-upsert':'true' }, body:f });
+    const r = await sbStor(`${SB}/storage/v1/object/central-entregas/${path.split('/').map(encodeURIComponent).join('/')}`, { method:'POST', headers:{ apikey:KEY, Authorization:'Bearer ' + sess.access_token, 'Content-Type':f.type || 'application/octet-stream', 'x-upsert':'true' }, body:f });
     if (!r.ok) throw new Error(await r.text());
     out.push({ entrega_id:e.id, path, nome:f.name.slice(0, 200), tipo:tipoArq(f), ordem:ordem0 + i });
   }
   return out;
 }
-async function apagaArqs(paths) { if (!paths.length) return; try { await fetch(`${SB}/storage/v1/object/central-entregas`, { method:'DELETE', headers:{ apikey:KEY, Authorization:'Bearer ' + sess.access_token, 'Content-Type':'application/json' }, body:JSON.stringify({ prefixes:paths }) }); } catch (e) {} }
+async function apagaArqs(paths) { if (!paths.length) return; try { await sbStor(`${SB}/storage/v1/object/central-entregas`, { method:'DELETE', headers:{ apikey:KEY, Authorization:'Bearer ' + sess.access_token, 'Content-Type':'application/json' }, body:JSON.stringify({ prefixes:paths }) }); } catch (e) {} }
 let preArq = [];
 const kb = n => n > 1048576 ? (n / 1048576).toFixed(1).replace('.', ',') + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
 function arqsRender() {
@@ -1510,7 +1522,7 @@ async function subirImagens(previaId, rodada, files) {
   const paths = [];
   for (const [i, f] of [...files].entries()) {
     const blob = await encolher(f), path = `${previaId}/r${rodada}-${i + 1}-${Math.random().toString(36).slice(2, 8)}.${blob.type === 'image/webp' ? 'webp' : 'jpg'}`;
-    const r = await fetch(`${SB}/storage/v1/object/central-previas/${path}`, { method:'POST', headers:{ apikey:KEY, Authorization:'Bearer ' + sess.access_token, 'Content-Type':blob.type, 'x-upsert':'true' }, body:blob });
+    const r = await sbStor(`${SB}/storage/v1/object/central-previas/${path}`, { method:'POST', headers:{ apikey:KEY, Authorization:'Bearer ' + sess.access_token, 'Content-Type':blob.type, 'x-upsert':'true' }, body:blob });
     if (!r.ok) throw new Error(await r.text());
     paths.push(path);
   }
@@ -1737,7 +1749,7 @@ const A = {
   },
   async 'pf-del'(d) { if (!confirm('Excluir este projeto do portfólio?')) return; const p = S.pf.find(x => x.id === d.id);
     await patch('pf', d.id, { deleted_at:new Date().toISOString(), publicado:false });
-    const paths = (p.imagens || []).filter(x => !/^assets\//.test(x)); if (paths.length) try { await fetch(`${SB}/storage/v1/object/central-portfolio`, { method:'DELETE', headers:{ apikey:KEY, Authorization:'Bearer ' + sess.access_token, 'Content-Type':'application/json' }, body:JSON.stringify({ prefixes:paths }) }); } catch (e) {}
+    const paths = (p.imagens || []).filter(x => !/^assets\//.test(x)); if (paths.length) try { await sbStor(`${SB}/storage/v1/object/central-portfolio`, { method:'DELETE', headers:{ apikey:KEY, Authorization:'Bearer ' + sess.access_token, 'Content-Type':'application/json' }, body:JSON.stringify({ prefixes:paths }) }); } catch (e) {}
     closeModal(); await sync('Projeto excluído'); },
   'ent-form'(d) {
     entArq.forEach(f => f._url && URL.revokeObjectURL(f._url)); entArq = [];
@@ -1757,7 +1769,7 @@ const A = {
   async 'pre-img-del'(d) {
     const v = S.pre.find(x => x.id === d.id);
     await patch('pre', v.id, { imagens:(v.imagens || []).filter(x => x !== d.p) });
-    try { await fetch(`${SB}/storage/v1/object/central-previas/${d.p.split('/').map(encodeURIComponent).join('/')}`, { method:'DELETE', headers:{ apikey:KEY, Authorization:'Bearer ' + sess.access_token } }); } catch (e) {}
+    try { await sbStor(`${SB}/storage/v1/object/central-previas/${d.p.split('/').map(encodeURIComponent).join('/')}`, { method:'DELETE', headers:{ apikey:KEY, Authorization:'Bearer ' + sess.access_token } }); } catch (e) {}
     closeModal(); await sync('Imagem removida');
   },
   'pre-form'(d) {
@@ -2033,13 +2045,13 @@ const F = {
         btn.textContent = `Enviando ${++n} de ${novos}…`;
         const raw = /^(video|image\/gif)/.test(x.f.type), blob = raw ? x.f : await encolher(x.f, 2400);
         const ext = raw ? (x.f.type === 'video/mp4' ? 'mp4' : 'gif') : blob.type === 'image/webp' ? 'webp' : 'jpg', path = `${row.id}/${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}.${ext}`;
-        const r = await fetch(`${SB}/storage/v1/object/central-portfolio/${path}`, { method:'POST', headers:{ apikey:KEY, Authorization:'Bearer ' + sess.access_token, 'Content-Type':blob.type, 'x-upsert':'true' }, body:blob });
+        const r = await sbStor(`${SB}/storage/v1/object/central-portfolio/${path}`, { method:'POST', headers:{ apikey:KEY, Authorization:'Bearer ' + sess.access_token, 'Content-Type':blob.type, 'x-upsert':'true' }, body:blob });
         if (!r.ok) throw new Error(await r.text());
         imgs.push(path);
       }
       await patch('pf', row.id, { ...body, imagens:imgs });
       const fora = ((p && p.imagens) || []).filter(x => !imgs.includes(x) && !/^assets\//.test(x));
-      if (fora.length) try { await fetch(`${SB}/storage/v1/object/central-portfolio`, { method:'DELETE', headers:{ apikey:KEY, Authorization:'Bearer ' + sess.access_token, 'Content-Type':'application/json' }, body:JSON.stringify({ prefixes:fora }) }); } catch (e) {}
+      if (fora.length) try { await sbStor(`${SB}/storage/v1/object/central-portfolio`, { method:'DELETE', headers:{ apikey:KEY, Authorization:'Bearer ' + sess.access_token, 'Content-Type':'application/json' }, body:JSON.stringify({ prefixes:fora }) }); } catch (e) {}
     } catch (er) { btn.disabled = false; btn.textContent = 'Tentar de novo'; throw er; }
     pfEd.forEach(x => x.u && URL.revokeObjectURL(x.u)); pfEd = []; closeModal(); await sync('Projeto salvo no portfólio');
   },
